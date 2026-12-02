@@ -191,37 +191,90 @@ def tile_scale(rooms, names):
     return max(1, min(4, int(MAX_PX / max((R - L) // 8, (B - T) // 8, 1))))
 
 
-def sections(rooms, order, checkpoints, reachable):
-    """The map in pictures (2026-11-17: 7A at one pixel per tile is 3600 px square, Farewell 18400 px wide - too
-    small to read in QQ): a section from each checkpoint room along the route - every side with checkpoints, not only
-    big ones (user: "if player directly guess *cg 5A 4, then the whole 5A will be calculated as same chapter ...
-    do not allow non-chapter whole room guess"); rooms the route never reaches (Farewell's golden-berry room) are
-    grouped by touch.
-    When every checkpoint is an "x-00" room of its own letter (5A: b-00 c-00 d-00 e-00), the vanilla names say the
-    section: 5A's d and e areas sit beside its c area, so walking by touch mixed them (2026-11-17)."""
-    letter = lambda n: n[0] if re.match(r"[a-z]-", n) else None
-    cps = sorted(checkpoints)
-    if cps and all(re.fullmatch(r"[a-z]-00", c) for c in cps) and len({c[0] for c in cps}) == len(cps):
-        letters = sorted({c[0] for c in cps} | ({letter(order[0])} if letter(order[0]) else set()))
-        parts = [[n for n in order if letter(n) == l] for l in letters]
-        parts = [p for p in parts if p]
-        rest = [n for n in order if letter(n) not in letters]
-        if letter(order[0]) is None:   # 8A starts in "00", "01"...: the rooms without a letter are its Start section
-            parts.insert(0, [n for n in rest if n in reachable])
-            rest = [n for n in rest if n not in reachable]
-    else:
-        parts, cur = [], []
-        for n in order:
-            if n not in reachable:
-                continue
-            if n in checkpoints and cur:
-                parts.append(cur)
-                cur = []
-            cur.append(n)
-        if cur:
+# Each side's checkpoint rooms in order, as Celeste's AreaData.Load lists them (read from Celeste.dll with
+# skinkit.dotnet, 2026-12-02); sides missing here use the map's checkpoint entities.
+AREA_CHECKPOINTS = {
+    "1-ForsakenCity|A": ["6", "9b"], "1-ForsakenCity|B": ["04", "08"], "2-OldSite|A": ["3", "end_3"],
+    "2-OldSite|B": ["03", "08b"], "3-CelestialResort|A": ["08-a", "09-d", "00-d"], "3-CelestialResort|B": ["06", "11", "16"],
+    "4-GoldenRidge|A": ["b-00", "c-00", "d-00"], "4-GoldenRidge|B": ["b-00", "c-00", "d-00"],
+    "5-MirrorTemple|A": ["b-00", "c-00", "d-00", "e-00"], "5-MirrorTemple|B": ["b-00", "c-00", "d-00"],
+    "6-Reflection|A": ["00", "04", "b-00", "boss-00", "after-00"], "6-Reflection|B": ["b-00", "c-00", "d-00"],
+    "7-Summit|A": ["b-00", "c-00", "d-00", "e-00b", "f-00", "g-00"], "9-Core|A": ["a-00", "c-00", "d-00"],
+    "LostLevels|A": ["a-00", "c-00", "e-00z", "f-door", "h-00b", "i-00", "j-00", "j-16"],
+}
+
+
+def name_key(n):
+    """A vanilla room name as (family, number, suffix): "c-03b" -> ("c-", 3, "b"), "end_3c" -> ("end_", 3, "c"),
+    "9b" -> ("", 9, "b"). None for names that don't follow play order (3A's "08-a", side rooms ending in "z")."""
+    m = re.fullmatch(r"([a-z]+[-_]|)(\d+)([a-y]?)", n)
+    return (m.group(1), int(m.group(2)), m.group(3)) if m else None
+
+
+def section_by_name(n, cps):
+    """The section a vanilla name says, or None. Within a family (2A's "end_", 6A's "boss-"): the latest checkpoint at
+    or before the room, else the section before that family's first checkpoint. Single-letter families without a
+    checkpoint follow the latest earlier letter (8A's b- rooms after a-00); number rooms before letter checkpoints are
+    the Start section (8A's "00".."02")."""
+    k = name_key(n)
+    if k is None:
+        return None
+    ks = [name_key(c) for c in cps]
+    fam = [(i + 1, x) for i, x in enumerate(ks) if x is not None and x[0] == k[0]]
+    if fam:
+        before = [i for i, x in fam if (x[1], x[2]) <= (k[1], k[2])]
+        return max(before) if before else fam[0][0] - 1
+    letters = [(i + 1, x[0][0]) for i, x in enumerate(ks) if x is not None and re.fullmatch(r"[a-z]-", x[0])]
+    if re.fullmatch(r"[a-z]-", k[0]) and letters:
+        before = [i for i, l in letters if l <= k[0][0]]
+        return max(before) if before else 0   # letters before the first checkpoint's (4A's a-): the Start section
+    if k[0] == "" and ks and all(x is not None and x[0] != "" for x in ks):
+        return 0
+    return None
+
+
+def passable(a, c):
+    """Rooms sharing an edge with open (non-solid) tiles on both sides somewhere: a real way through."""
+    ga, gc = grid(a["solids"], a["w"] // 8, a["h"] // 8), grid(c["solids"], c["w"] // 8, c["h"] // 8)
+    ax, ay, cx, cy = a["x"] // 8, a["y"] // 8, c["x"] // 8, c["y"] // 8
+    aw, ah, cw, ch = a["w"] // 8, a["h"] // 8, c["w"] // 8, c["h"] // 8
+
+    def open_at(g, gx, gy, w, h, tx, ty):
+        x, y = tx - gx, ty - gy
+        return 0 <= x < w and 0 <= y < h and not g[y][x]
+    if ax + aw == cx or cx + cw == ax:
+        ea, ec = (ax + aw - 1, cx) if ax + aw == cx else (ax, cx + cw - 1)
+        return any(open_at(ga, ax, ay, aw, ah, ea, t) and open_at(gc, cx, cy, cw, ch, ec, t)
+                   for t in range(max(ay, cy), min(ay + ah, cy + ch)))
+    if ay + ah == cy or cy + ch == ay:
+        ea, ec = (ay + ah - 1, cy) if ay + ah == cy else (ay, cy + ch - 1)
+        return any(open_at(ga, ax, ay, aw, ah, t, ea) and open_at(gc, cx, cy, cw, ch, t, ec)
+                   for t in range(max(ax, cx), min(ax + aw, cx + cw)))
+    return False
+
+
+# Sides without strawberries to anchor the spreading, whose route split already matched the game (2026-11-17).
+ROUTE_SECTIONS = {"6-Reflection", "LostLevels"}
+
+
+def route_sections(rooms, order, cps, reachable):
+    """Split the walk along the side at each checkpoint room; rooms it never reaches are grouped by touch after."""
+    parts, cur = [], []
+    for n in order:
+        if n not in reachable:
+            continue
+        if n in cps and cur:
             parts.append(cur)
-        rest = [n for n in order if n not in reachable]
-    while rest:   # connected groups of the unreached rooms
+            cur = []
+        cur.append(n)
+    if cur:
+        parts.append(cur)
+    return parts + touch_groups(rooms, [n for n in order if n not in reachable])
+
+
+def touch_groups(rooms, rest):
+    rest, parts = list(rest), []
+    while rest:
         group, todo = [], [rest.pop(0)]
         while todo:
             n = todo.pop()
@@ -231,6 +284,40 @@ def sections(rooms, order, checkpoints, reachable):
                 todo.append(m)
         parts.append(sorted(group, key=lambda n: rooms[n]["num"]))
     return parts
+
+
+def sections(rooms, order, start, cps, berries):
+    """The side's map in pictures: one per section of the game's own checkpoints (every side with checkpoints, user
+    2026-11-17: "do not allow non-chapter whole room guess"). 2026-12-02 (user, after the 3A round in the MaoBot group:
+    "chapter分割还是有问题" - players asked "咕桃谁教你这么分cp的", "那里不是3a-2吗" about 3A's 03-a): rooms are no longer
+    split along a walk by touch, which mixed areas that overlap on the map. A room's section is, in order of trust:
+    its strawberry's checkpointID (the game's own answer), the start / checkpoint rooms, its vanilla name, else the
+    section of the room it opens into (shared edge with open tiles), else of a room it touches. Checked by leaving
+    each strawberry out in turn: 2 of 199 strawberry rooms predicted wrong (3A 03-b, 04-b, which have strawberries).
+    Rooms none of this reaches (Farewell's golden room, 5A's void) are grouped by touch after the rest."""
+    sec = {}
+    for n, ids in berries.items():
+        if n in rooms and len(ids) == 1:
+            sec[n] = next(iter(ids))
+    for i, c in enumerate([start] + cps):
+        if c in rooms:
+            sec.setdefault(c, i)
+    for n in rooms:
+        if n not in sec:
+            s = section_by_name(n, cps)
+            if s is not None:
+                sec[n] = s
+    for link in (passable, touch):
+        nb = {n: [m for m in rooms if m != n and link(rooms[n], rooms[m])] for n in rooms}
+        q = deque(sec)
+        while q:
+            r = q.popleft()
+            for m in nb[r]:
+                if m not in sec:
+                    sec[m] = sec[r]
+                    q.append(m)
+    parts = [[n for n in order if sec.get(n) == k] for k in sorted(set(sec.values()))]
+    return [p for p in parts if p] + touch_groups(rooms, [n for n in order if n not in sec])
 
 
 def draw_overview(rooms, order, path, label=""):
@@ -297,15 +384,18 @@ def build_side(celeste, exports, stem, side, out, names):
     m = read_map(bin_path)
     levels = next(c for c in m["children"] if c["name"] == "levels")["children"]
     scanned = {p.name for p in scan.iterdir() if p.is_dir()} if scan.exists() else set()
-    rooms, checkpoints = {}, set()
+    rooms, checkpoints, berries = {}, [], {}
     for lv in levels:
         a = lv["attrs"]
         name = a["name"][4:] if a["name"].startswith("lvl_") else a["name"]
         if scanned and name not in scanned or name.startswith(SKIP_PREFIX) or name in SKIP_ROOMS:
             continue
         ch = {c["name"]: c for c in lv["children"]}
-        if any(e["name"] == "checkpoint" for e in ch.get("entities", {"children": []})["children"]):
-            checkpoints.add(name)
+        for e in ch.get("entities", {"children": []})["children"]:
+            if e["name"] == "checkpoint" and name not in checkpoints:
+                checkpoints.append(name)
+            if e["name"] == "strawberry" and stem != "LostLevels":   # Farewell's one is the moon berry
+                berries.setdefault(name, set()).add(e["attrs"].get("checkpointID", 0))
         rooms[name] = {"name": name, "x": a["x"], "y": a["y"], "w": a["width"], "h": a["height"],
                        "solids": ch.get("solids", {"attrs": {}})["attrs"].get("innerText", ""),
                        "bg": ch.get("bg", {"attrs": {}})["attrs"].get("innerText", "")}
@@ -317,9 +407,7 @@ def build_side(celeste, exports, stem, side, out, names):
             start = n
             break
     start = START_ROOM.get(stem, start) if START_ROOM.get(stem) in rooms else start
-    # a "start" room that touches nothing (5B, 6A) is the side's own Start section; 2A's is part of its first section
-    pre = [n for n in FIRST_SECTION.get(stem, ["start"]) if n in rooms
-           and not any(touch(rooms[n], rooms[m]) for m in rooms if m != n)]
+    pre = [n for n in FIRST_SECTION.get(stem, []) if n in rooms]
     main = {n: r for n, r in rooms.items() if n not in pre}
     order, reachable = number_rooms(main, start, "end" if "end" in main else None)
     order = pre + order   # global numbers: the separate Start section first
@@ -330,7 +418,11 @@ def build_side(celeste, exports, stem, side, out, names):
     # (2026-11-17, user: "maybe use things like 7A-3 5? and send forward folded messages after chosen a chapter, with
     # each subchapter a image") rooms are numbered within their section: a guess is "7A-3 5"; one-section sides
     # keep "1A 19" (section 1).
-    parts = ([pre] if pre else []) + sections(rooms, [n for n in order if n not in pre], checkpoints, reachable)
+    cps = AREA_CHECKPOINTS.get(f"{stem}|{side}") or [c for c in checkpoints if c != start]
+    if stem in ROUTE_SECTIONS:
+        parts = ([pre] if pre else []) + route_sections(rooms, [n for n in order if n not in pre], cps, reachable)
+    else:
+        parts = sections(rooms, order, pre[0] if pre else start, cps, berries)
     maps = []
     for i, part in enumerate(parts, 1):
         for j, n in enumerate(part, 1):
