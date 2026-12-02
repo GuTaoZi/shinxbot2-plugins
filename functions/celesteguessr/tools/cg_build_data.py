@@ -174,6 +174,14 @@ def grid(text, w, h):
     return [[(rows[y][x] if y < len(rows) and x < len(rows[y]) else "0") != "0" for x in range(w)] for y in range(h)]
 
 
+def cjk_font(size):
+    """The section label has Chinese ("个房间"); Arial has none and drew boxes (found 2026-12-02)."""
+    for f in ("C:/Windows/Fonts/msyhbd.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"):
+        if os.path.exists(f):
+            return ImageFont.truetype(f, size)
+    return font(size)
+
+
 def font(size):
     for f in ("C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
         if os.path.exists(f):
@@ -357,7 +365,7 @@ def draw_overview(rooms, order, path, label=""):
         d.rounded_rectangle((x0 + 3, y0 + 3, x0 + 3 + bw, y0 + 3 + bh), radius=bh / 3, fill=(251, 114, 153, 235))
         d.text((x0 + 3 + bw / 2, y0 + 3 + bh / 2), t, font=f, fill=(255, 255, 255), anchor="mm")
     if label:   # which section of the chapter this picture is
-        lf = font(22)
+        lf = cjk_font(22)
         d.rounded_rectangle((6, 4, 16 + d.textlength(label, font=lf), 34), radius=8, fill=(0, 0, 0, 170))
         d.text((11, 19), label, font=lf, fill=(255, 214, 0), anchor="lm")
     img.save(path)
